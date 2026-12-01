@@ -63,19 +63,6 @@ Pull requests build the image and run the self-check without pushing.
 Changing the base image or CUDA/torch line means changing the `FROM` line, the
 `EXPECT_TORCH*` build args and the `FLAVOR` in the workflow together.
 
-## One-time setup: make the package public
-
-GHCR creates a new package as **private**. After the first push, open the
-package (**github.com/georg-jung → Packages → beat-this-runpod-training →
-Package settings**) and use **Change visibility → Public**, so RunPod can pull
-without registry credentials. Check with:
-
-```bash
-docker manifest inspect ghcr.io/georg-jung/beat-this-runpod-training:cu128-torch280-v1
-```
-
-(run while logged out of ghcr.io).
-
 ## Build notes
 
 The base image is about 12 GB compressed. The workflow frees disk on the
