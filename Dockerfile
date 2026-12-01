@@ -16,8 +16,8 @@ FROM runpod/pytorch:1.2.0-cu1281-torch280-ubuntu2404@sha256:625520378cc41260451a
 # What the self-check holds the finished image to.
 ARG EXPECT_TORCH=2.8.0+cu128
 ARG EXPECT_TORCH_CUDA=12.8
-ARG RCLONE_VERSION=1.75.1
-ARG RCLONE_DEB_SHA256=09c9f7606ed9e31eecc1eec26a89992cf2931a8d2d1a5f0ae2bb1c11630ffb15
+ARG PIN_RCLONE_VERSION=1.75.1
+ARG PIN_RCLONE_DEB_SHA256=09c9f7606ed9e31eecc1eec26a89992cf2931a8d2d1a5f0ae2bb1c11630ffb15
 
 LABEL org.opencontainers.image.source="https://github.com/georg-jung/beat-this-runpod-training" \
       org.opencontainers.image.description="RunPod training image for Beat This: runpod/pytorch cu128/torch 2.8.0 + pinned rclone and audio/training Python deps" \
@@ -34,12 +34,14 @@ RUN apt-get update \
  && rm -rf /var/lib/apt/lists/*
 
 # 2. Pinned rclone, checksum-verified (pod bootstraps then skip their download).
+#    The args must not start with RCLONE_: rclone reads RCLONE_* env vars as
+#    flags (RCLONE_VERSION would become --version=...).
 RUN curl -fsSL --proto '=https' --tlsv1.2 -o /tmp/rclone.deb \
-      "https://downloads.rclone.org/v${RCLONE_VERSION}/rclone-v${RCLONE_VERSION}-linux-amd64.deb" \
- && echo "${RCLONE_DEB_SHA256}  /tmp/rclone.deb" | sha256sum -c - \
+      "https://downloads.rclone.org/v${PIN_RCLONE_VERSION}/rclone-v${PIN_RCLONE_VERSION}-linux-amd64.deb" \
+ && echo "${PIN_RCLONE_DEB_SHA256}  /tmp/rclone.deb" | sha256sum -c - \
  && dpkg -i /tmp/rclone.deb \
  && rm -f /tmp/rclone.deb \
- && test "$(rclone version | head -1)" = "rclone v${RCLONE_VERSION}"
+ && test "$(rclone version | head -1)" = "rclone v${PIN_RCLONE_VERSION}"
 
 # 3. Python packages. torch & co. are frozen at the base image's exact builds
 #    by a constraints file written BEFORE anything is installed, so pip fails
@@ -66,5 +68,5 @@ RUN D=/opt/beat-this-image \
 # 4. Self-check: fails the build on any drift (CPU only; no GPU needed).
 COPY --chmod=755 image/selfcheck.sh /opt/beat-this-image/selfcheck.sh
 RUN printf 'EXPECT_TORCH=%s\nEXPECT_TORCH_CUDA=%s\nEXPECT_RCLONE=%s\n' \
-      "$EXPECT_TORCH" "$EXPECT_TORCH_CUDA" "$RCLONE_VERSION" > /opt/beat-this-image/expected.env \
+      "$EXPECT_TORCH" "$EXPECT_TORCH_CUDA" "$PIN_RCLONE_VERSION" > /opt/beat-this-image/expected.env \
  && /opt/beat-this-image/selfcheck.sh
