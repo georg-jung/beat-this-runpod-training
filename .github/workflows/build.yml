@@ -88,17 +88,23 @@ jobs:
               -H "Authorization: Bearer $tok" -H "Accept: $acc" \
               "https://ghcr.io/v2/${repo}/manifests/$1"
           }
-          code=$(fetch "$VTAG")
-          if [[ "$code" == 200 ]]; then
-            echo "::error::${IMAGE}:${VTAG} already exists; version tags are immutable. Bump the version instead."; exit 1
-          fi
+          vcode=$(fetch "$VTAG")
+          vdigest="sha256:$(sha256sum manifest.json | cut -d' ' -f1)"
           code=$(fetch "sha-${SHORT}")
+          digest="sha256:$(sha256sum manifest.json | cut -d' ' -f1)"
+          if [[ "$vcode" == 200 ]]; then
+            # Rerun for the same commit (e.g. git tag pushed after a manual run): fine.
+            if [[ "$code" == 200 && "$vdigest" == "$digest" ]]; then
+              echo "${IMAGE}:${VTAG} already points at sha-${SHORT} (${digest}): nothing to do"
+              { echo "promoted=true"; echo "digest=$digest"; } >> "$GITHUB_OUTPUT"; exit 0
+            fi
+            echo "::error::${IMAGE}:${VTAG} already exists (${vdigest}) and is not this commit's image; version tags are immutable. Bump the version instead."; exit 1
+          fi
           if [[ "$code" != 200 ]]; then
             echo "no ${IMAGE}:sha-${SHORT} yet (HTTP $code): building"
             echo "promoted=false" >> "$GITHUB_OUTPUT"; exit 0
           fi
           ct=$(grep -i '^content-type:' hdr.txt | head -1 | cut -d' ' -f2- | tr -d '\r')
-          digest="sha256:$(sha256sum manifest.json | cut -d' ' -f1)"
           curl -fsS -X PUT -H "Authorization: Bearer $tok" -H "Content-Type: $ct" \
             --data-binary @manifest.json "https://ghcr.io/v2/${repo}/manifests/${VTAG}"
           echo "tagged ${IMAGE}:sha-${SHORT} (${digest}) as ${VTAG}, no rebuild"

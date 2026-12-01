@@ -57,7 +57,8 @@ Pull requests build the image and run the self-check without pushing.
    If `sha-<short>` already exists for that commit, the workflow points
    `cu128-torch280-v2` at the same manifest (same digest) without rebuilding.
    A manual run (**Actions → build → Run workflow**, `tag` = `cu128-torch280-v2`)
-   does the same.
+   does the same. Pushing the git tag after such a manual run is a no-op, as
+   long as the version tag already points at that commit's image.
 4. Copy the `@sha256:...` digest from the run summary into the job specs.
 
 Changing the base image or CUDA/torch line means changing the `FROM` line, the
