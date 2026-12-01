@@ -1,0 +1,202 @@
+name: build
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+    paths:          # not evaluated for tag pushes
+      - Dockerfile
+      - image/**
+      - .github/workflows/build.yml
+  pull_request:
+    paths:
+      - Dockerfile
+      - image/**
+      - .github/workflows/build.yml
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Immutable version tag to publish besides sha-<short>, e.g. cu128-torch280-v1 (empty = sha tag only)'
+        required: false
+        default: ''
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  IMAGE: ghcr.io/georg-jung/beat-this-runpod-training
+  # A pushed git tag vN publishes ${FLAVOR}-vN.
+  FLAVOR: cu128-torch280
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    steps:
+      - name: Resolve version tag
+        id: ver
+        env:
+          EVENT: ${{ github.event_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          vtag=""
+          if [[ "$EVENT" == push && "$GITHUB_REF" == refs/tags/* ]]; then
+            vtag="${FLAVOR}-${GITHUB_REF_NAME}"
+          elif [[ "$EVENT" == workflow_dispatch ]]; then
+            vtag="$INPUT_TAG"
+          fi
+          if [[ -n "$vtag" ]]; then
+            if [[ ! "$vtag" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$ || "$vtag" == latest || "$vtag" == sha-* ]]; then
+              echo "::error::invalid version tag '$vtag' (no 'latest', no 'sha-' prefix, [A-Za-z0-9_.-] only)"; exit 1
+            fi
+          fi
+          echo "vtag=$vtag" >> "$GITHUB_OUTPUT"
+          echo "short=${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
+          echo "version tag: '${vtag}', commit tag: sha-${GITHUB_SHA::7}"
+
+      - name: Log in to GHCR
+        if: github.event_name != 'pull_request'
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # Version tags are immutable: never move one that exists. If this commit
+      # was already built (sha-<short> exists), point the version tag at that
+      # exact manifest instead of rebuilding, so both tags share one digest.
+      - name: Guard / promote version tag
+        id: promote
+        if: github.event_name != 'pull_request' && steps.ver.outputs.vtag != ''
+        env:
+          VTAG: ${{ steps.ver.outputs.vtag }}
+          SHORT: ${{ steps.ver.outputs.short }}
+          GH_ACTOR: ${{ github.actor }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          repo="${IMAGE#ghcr.io/}"
+          tok=$(curl -fsSL -u "${GH_ACTOR}:${GH_TOKEN}" \
+            "https://ghcr.io/token?service=ghcr.io&scope=repository:${repo}:pull,push" | jq -r .token)
+          acc='application/vnd.oci.image.manifest.v1+json,application/vnd.docker.distribution.manifest.v2+json,application/vnd.oci.image.index.v1+json,application/vnd.docker.distribution.manifest.list.v2+json'
+          fetch() {  # fetch <ref> -> manifest.json + hdr.txt, returns curl's status
+            curl -sS -o manifest.json -D hdr.txt -w '%{http_code}' \
+              -H "Authorization: Bearer $tok" -H "Accept: $acc" \
+              "https://ghcr.io/v2/${repo}/manifests/$1"
+          }
+          code=$(fetch "$VTAG")
+          if [[ "$code" == 200 ]]; then
+            echo "::error::${IMAGE}:${VTAG} already exists; version tags are immutable. Bump the version instead."; exit 1
+          fi
+          code=$(fetch "sha-${SHORT}")
+          if [[ "$code" != 200 ]]; then
+            echo "no ${IMAGE}:sha-${SHORT} yet (HTTP $code): building"
+            echo "promoted=false" >> "$GITHUB_OUTPUT"; exit 0
+          fi
+          ct=$(grep -i '^content-type:' hdr.txt | head -1 | cut -d' ' -f2- | tr -d '\r')
+          digest="sha256:$(sha256sum manifest.json | cut -d' ' -f1)"
+          curl -fsS -X PUT -H "Authorization: Bearer $tok" -H "Content-Type: $ct" \
+            --data-binary @manifest.json "https://ghcr.io/v2/${repo}/manifests/${VTAG}"
+          echo "tagged ${IMAGE}:sha-${SHORT} (${digest}) as ${VTAG}, no rebuild"
+          { echo "promoted=true"; echo "digest=$digest"; } >> "$GITHUB_OUTPUT"
+
+      - name: Reclaim disk space
+        if: steps.promote.outputs.promoted != 'true'
+        run: |
+          {
+            echo "## Disk"
+            echo '```'
+            echo "before cleanup:"; df -h / /mnt
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/.ghcup /usr/local/lib/android \
+            /usr/local/share/boost /opt/hostedtoolcache/CodeQL /usr/share/swift \
+            /usr/local/share/powershell /usr/local/share/chromium /usr/lib/jvm \
+            /opt/microsoft /opt/google /opt/az
+          docker system prune -af --volumes > /dev/null
+          sudo swapoff -a && sudo rm -f /swapfile /mnt/swapfile || true
+          # BuildKit state (the ~12 GB compressed base plus its unpacked layers)
+          # lives under Docker's data-root. If the runner's /mnt disk has more
+          # room than /, move the data-root there.
+          root_free=$(df --output=avail -B1G / | tail -1 | tr -d ' ')
+          mnt_free=$(df --output=avail -B1G /mnt | tail -1 | tr -d ' ')
+          if (( mnt_free > root_free )); then
+            echo "moving docker data-root to /mnt/docker (/: ${root_free}G free, /mnt: ${mnt_free}G free)" | tee -a "$GITHUB_STEP_SUMMARY"
+            sudo systemctl stop docker docker.socket
+            sudo mkdir -p /mnt/docker
+            cfg=/etc/docker/daemon.json
+            [[ -s $cfg ]] || echo '{}' | sudo tee $cfg > /dev/null
+            sudo jq '. + {"data-root": "/mnt/docker"}' $cfg | sudo tee $cfg.new > /dev/null
+            sudo mv $cfg.new $cfg
+            sudo systemctl start docker
+            docker info --format 'data-root: {{.DockerRootDir}}'
+          fi
+          {
+            echo "after cleanup:"; df -h / /mnt
+            echo '```'
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/checkout@v7
+        if: steps.promote.outputs.promoted != 'true'
+
+      - uses: docker/setup-buildx-action@v4
+        if: steps.promote.outputs.promoted != 'true'
+
+      - name: Image tags
+        id: meta
+        uses: docker/metadata-action@v6
+        with:
+          images: ${{ env.IMAGE }}
+          flavor: latest=false
+          tags: |
+            type=sha,prefix=sha-,format=short
+            type=raw,value=${{ steps.ver.outputs.vtag }},enable=${{ steps.ver.outputs.vtag != '' }}
+
+      - name: Build${{ github.event_name != 'pull_request' && ' and push' || ' (self-check only, no push)' }}
+        id: build
+        if: steps.promote.outputs.promoted != 'true'
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          platforms: linux/amd64
+          push: ${{ github.event_name != 'pull_request' }}
+          # Never load into the local daemon: that would duplicate the ~25 GB image on disk.
+          load: false
+          # Single-platform manifest without an attestation index, so the
+          # digest is the image manifest itself.
+          provenance: false
+          sbom: false
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+
+      - name: Summary
+        if: always()
+        env:
+          TAGS: ${{ steps.meta.outputs.tags }}
+          DIGEST: ${{ steps.build.outputs.digest || steps.promote.outputs.digest }}
+          PROMOTED: ${{ steps.promote.outputs.promoted }}
+          PUSHED: ${{ github.event_name != 'pull_request' }}
+        run: |
+          {
+            echo "## Image"
+            echo '```'
+            df -h / /mnt | sed 's/^/disk at end: /'
+            echo '```'
+            if [[ "$PUSHED" == true && -n "$DIGEST" ]]; then
+              [[ "$PROMOTED" == true ]] && echo "Re-tagged the existing build of this commit (no rebuild)." && echo
+              echo "Digest: \`$DIGEST\`"
+              echo
+              echo "Immutable reference to pin in job specs:"
+              echo '```'
+              echo "${IMAGE}@${DIGEST}"
+              echo '```'
+              echo "Tags:"
+              for t in $TAGS; do echo "- \`$t\`"; done
+            else
+              echo "Not pushed (pull request or failed build). Tags that would be published:"
+              for t in $TAGS; do echo "- \`$t\`"; done
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"

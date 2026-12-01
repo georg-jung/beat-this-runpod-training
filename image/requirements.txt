@@ -1,0 +1,17 @@
+# Python packages baked on top of the base image. Exact pins so a rebuild of
+# the same commit resolves the same top-level set. torch/torchaudio/torchvision
+# /triton are NOT listed: they come from the base image and are frozen there by
+# a constraints file the Dockerfile writes before this install runs.
+einops==0.8.2
+rotary-embedding-torch==0.9.2
+soxr==1.2.0
+pytorch-lightning==2.6.6
+pandas==3.1.2
+mir_eval==0.8.2
+soundfile==0.14.0
+scipy==1.18.1
+scikit-learn==1.9.1
+wandb==0.31.2
+pytest==9.2.0
+pyyaml==6.0.4
+tqdm==4.70.1
